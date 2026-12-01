@@ -23,6 +23,7 @@ md-5 = "0.10"
 num-bigint = "0.4"
 mp3-duration = "0.1"
 rusty_mp3 = "1.0.5"
+zip = { version = "2", default-features = false, features = ["deflate"] }
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 waki = "0.5.1"

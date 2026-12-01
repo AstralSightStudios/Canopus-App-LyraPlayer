@@ -17,13 +17,14 @@ pub const ORIGINAL: u32 = 0;
 pub const HIGH: u32 = 128;
 pub const STANDARD: u32 = 96;
 pub const SMALL: u32 = 64;
+pub const TINY: u32 = 32;
 
 pub const DEFAULT: u32 = ORIGINAL;
 
 /// Snaps a host-provided value to one of the choices the page offers.
 pub fn normalized(value: u32) -> u32 {
     match value {
-        ORIGINAL | SMALL | STANDARD | HIGH => value,
+        ORIGINAL | TINY | SMALL | STANDARD | HIGH => value,
         _ => DEFAULT,
     }
 }
@@ -146,6 +147,7 @@ mod tests {
     #[test]
     fn choices_are_normalized() {
         assert_eq!(normalized(ORIGINAL), ORIGINAL);
+        assert_eq!(normalized(TINY), TINY);
         assert_eq!(normalized(SMALL), SMALL);
         assert_eq!(normalized(STANDARD), STANDARD);
         assert_eq!(normalized(HIGH), HIGH);

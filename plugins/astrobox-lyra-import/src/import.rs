@@ -80,6 +80,8 @@ pub struct ImportRequest {
     pub palette: Palette,
     pub assets: Vec<ImportAsset>,
     pub temp_directory: Option<Arc<TempDirectory>>,
+    /// Directories that must outlive the request (compressed audio, prepared artwork).
+    pub extra_dirs: Vec<Arc<TempDirectory>>,
 }
 
 /// `len` bytes of a file from `start` on.
@@ -108,6 +110,7 @@ struct Active {
     addr: String,
     sender: Sender,
     _temp_directory: Option<Arc<TempDirectory>>,
+    _extra_dirs: Vec<Arc<TempDirectory>>,
     /// The module has answered `HELLO`; until then nothing else is sent.
     greeted: bool,
     total: u64,
@@ -340,6 +343,133 @@ pub async fn drive_queue() {
     crate::ui::rerender();
 }
 
+/// Starts the next queued local import when nothing is being transferred.
+pub async fn drive_local_queue() {
+    let acquired = state::with_state(|state| {
+        if state.local_driving {
+            false
+        } else {
+            state.local_driving = true;
+            true
+        }
+    });
+    if !acquired {
+        return;
+    }
+    loop {
+        if abort_blocked() {
+            state::with_state(|state| state.local_driving = false);
+            break;
+        }
+        let next = state::with_state(|state| {
+            if state.active || state.local_queue.is_empty() {
+                state.local_driving = false;
+                return None;
+            }
+            let addr = state.selected_addr.clone();
+            let bitrate = state.local_audio_bitrate;
+            let item = state.local_queue.remove(0);
+            state.local_current = Some(item.id);
+            Some((item, addr, bitrate))
+        });
+        let Some((item, addr, bitrate)) = next else { break };
+        let name = item.name.clone();
+        let result = start_local_track(item, addr, bitrate).await;
+        state::with_state(|state| state.local_driving = false);
+        if let Err(error) = result {
+            state::with_state(|state| {
+                state.local_current = None;
+                state.status = format!("《{name}》无法开始导入：{error}");
+            });
+            continue;
+        }
+        break;
+    }
+    crate::ui::rerender();
+}
+
+/// Compresses the audio when asked to, prepares the cover and hands the request to
+/// the sender.
+async fn start_local_track(
+    track: state::LocalQueuedTrack,
+    addr: String,
+    bitrate: u32,
+) -> Result<(), String> {
+    if addr.is_empty() {
+        return Err("请选择已连接设备".to_string());
+    }
+    let mut extra_dirs = track.source_dirs.clone();
+    let size = fs::metadata(&track.audio_path)
+        .map_err(|error| format!("无法读取音频：{error}"))?
+        .len();
+    let source_kbps = if track.duration_ms > 0 {
+        (size.saturating_mul(8) / u64::from(track.duration_ms)) as u32
+    } else {
+        0
+    };
+    let mut audio_path = track.audio_path.clone();
+    // Never "upscale" a file that is already below the selected bitrate.
+    let compress =
+        bitrate != crate::audio::ORIGINAL && (source_kbps == 0 || bitrate < source_kbps);
+    if compress {
+        let directory = crate::artwork::unique_output_directory("local-audio");
+        let compressed = directory.join("audio.mp3");
+        state::with_state(|state| state.status = format!("正在压缩《{}》…", track.name));
+        crate::ui::rerender();
+        let result = fs::create_dir_all(&directory)
+            .map_err(|error| format!("无法创建压缩目录：{error}"))
+            .and_then(|_| crate::audio::compress(Path::new(&audio_path), &compressed, bitrate));
+        match result {
+            Ok(()) => {
+                audio_path = compressed.to_string_lossy().into_owned();
+                extra_dirs.push(Arc::new(TempDirectory(directory)));
+            }
+            Err(error) => {
+                let _ = fs::remove_dir_all(&directory);
+                state::with_state(|state| {
+                    state.status = format!("《{}》压缩失败，将导入原文件：{error}", track.name);
+                });
+            }
+        }
+    }
+    let mut assets = vec![ImportAsset::audio(audio_path)];
+    let mut palette = Palette::default();
+    if let Some(cover) = &track.cover_path {
+        let output = crate::artwork::unique_output_directory("local-artwork");
+        match crate::artwork::prepare(Path::new(cover), &output) {
+            Ok(prepared) => {
+                palette = prepared.palette;
+                assets.push(ImportAsset::cover(prepared.cover_path));
+                extra_dirs.push(Arc::new(TempDirectory(output)));
+            }
+            Err(error) => {
+                tracing::warn!(%error, "local cover processing skipped");
+                state::with_state(|state| {
+                    state.status =
+                        format!("《{}》封面处理失败，将仅导入音频：{error}", track.name);
+                });
+            }
+        }
+    }
+    if let Some(lyrics) = &track.lyrics_path {
+        assets.push(ImportAsset::lyrics(lyrics.clone(), track.lyrics_format));
+    }
+    state::with_state(|state| state.import_title = track.name.clone());
+    start(ImportRequest {
+        addr,
+        track_id: track.id,
+        name: track.name,
+        artists: track.artists,
+        album: track.album,
+        duration_ms: track.duration_ms,
+        palette,
+        assets,
+        temp_directory: None,
+        extra_dirs,
+    })
+    .await
+}
+
 pub async fn start(request: ImportRequest) -> Result<(), String> {
     let abort_guard = lock_abort();
     if abort_guard.is_some() {
@@ -362,6 +492,7 @@ pub async fn start(request: ImportRequest) -> Result<(), String> {
             addr: addr.clone(),
             sender,
             _temp_directory: request.temp_directory,
+            _extra_dirs: request.extra_dirs,
             greeted: false,
             total,
             started: Instant::now(),
@@ -514,6 +645,7 @@ async fn pump(id: u64) {
                         *guard = None;
                         state::with_state(|state| {
                             state.active = false;
+                            state.local_current = None;
                             state.sent = total;
                             state.speed_bytes_per_second = (total as f64 / seconds) as u64;
                             state.status = "导入完成，歌曲已出现在手表的 Lyra Player 中。".to_string();
@@ -635,6 +767,7 @@ fn failure_text(failure: Failure) -> String {
 fn finish_error(error: &str) {
     state::with_state(|state| {
         state.active = false;
+        state.local_current = None;
         if state.cloud_current.is_some() {
             state.cloud_error = format!("《{}》导入失败：{error}", state.import_title);
         }
@@ -689,7 +822,7 @@ mod queue_tests {
         };
         Active {
             id, addr: "watch".into(), sender: Sender::new(meta, vec![]),
-            _temp_directory: None, greeted: true, total: 0,
+            _temp_directory: None, _extra_dirs: vec![], greeted: true, total: 0,
             started: Instant::now(), last_progress: Instant::now(), pumping: true,
             speed_mark: (Instant::now(), 0), round_trips: (Duration::ZERO, 0),
         }
@@ -733,7 +866,7 @@ mod queue_tests {
         assert!(matches!(future.as_mut().poll(&mut context), Poll::Pending));
         assert!(!state::snapshot().active);
         assert!(lock_abort().is_some());
-        let request = ImportRequest { addr: "watch".into(), track_id: 2, name: "new".into(), artists: vec![], album: String::new(), duration_ms: 0, palette: Palette::default(), assets: vec![], temp_directory: None };
+        let request = ImportRequest { addr: "watch".into(), track_id: 2, name: "new".into(), artists: vec![], album: String::new(), duration_ms: 0, palette: Palette::default(), assets: vec![], temp_directory: None, extra_dirs: vec![] };
         let mut start_future = pin!(start(request));
         assert!(matches!(start_future.as_mut().poll(&mut context), Poll::Ready(Err(_))));
         tx.send(()).unwrap();
@@ -832,7 +965,7 @@ mod queue_tests {
             state.active = false;
             state.cloud_driving = true;
             state.cloud_queue.clear();
-            state.cloud_queue.push(ImportRequest { addr: "watch".into(), track_id: 7, name: "queued".into(), artists: vec![], album: String::new(), duration_ms: 0, palette: Palette::default(), assets: vec![], temp_directory: None });
+            state.cloud_queue.push(ImportRequest { addr: "watch".into(), track_id: 7, name: "queued".into(), artists: vec![], album: String::new(), duration_ms: 0, palette: Palette::default(), assets: vec![], temp_directory: None, extra_dirs: vec![] });
         });
         let (entered_tx, entered_rx) = mpsc::channel();
         let (resume_tx, resume_rx) = mpsc::channel();

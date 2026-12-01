@@ -1,4 +1,5 @@
 use std::{
+    io::Read,
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -17,10 +18,13 @@ use crate::{artwork, audio, connect, id3, import, library, netease};
 
 const EVENT_TAB_PREFIX: &str = "action:tab.";
 const EVENT_PICK_AUDIO: &str = "action:file.audio";
+const EVENT_PICK_ZIP: &str = "action:file.zip";
 const EVENT_PICK_COVER: &str = "action:file.cover";
 const EVENT_PICK_LYRICS: &str = "action:file.lyrics";
 const EVENT_REFRESH: &str = "action:devices.refresh";
 const EVENT_START_LOCAL: &str = "action:import.local";
+/// `action:local.queue.cancel.<queue id>`
+const EVENT_LOCAL_QUEUE_CANCEL_PREFIX: &str = "action:local.queue.cancel.";
 const EVENT_CANCEL: &str = "action:import.cancel";
 const EVENT_DISMISS: &str = "action:import.dismiss";
 const EVENT_DEVICE: &str = "input:device";
@@ -136,6 +140,7 @@ pub async fn on_event(event_id: &str, payload: &str) {
             }
         }
         EVENT_PICK_AUDIO => pick_asset("audio", &["mp3"]).await,
+        EVENT_PICK_ZIP => pick_zip().await,
         EVENT_PICK_COVER => pick_asset("cover", &["jpg", "jpeg", "png"]).await,
         EVENT_PICK_LYRICS => pick_asset("lyrics", &["lrc", "json", "txt"]).await,
         EVENT_REFRESH => {
@@ -159,6 +164,9 @@ pub async fn on_event(event_id: &str, payload: &str) {
             state::with_state(|state| {
                 state.local_audio_bitrate = audio::normalized(bitrate);
             });
+            if let Err(error) = state::save_audio_bitrate(bitrate) {
+                state::with_state(|state| state.status = error);
+            }
         }
         EVENT_START_LOCAL => start_local().await,
         EVENT_SEARCH_CLOUD => search_cloud(),
@@ -193,6 +201,12 @@ pub async fn on_event(event_id: &str, payload: &str) {
                 state.status.clear();
             }
         }),
+        event if event.starts_with(EVENT_LOCAL_QUEUE_CANCEL_PREFIX) => {
+            if let Some(id) = id(event, EVENT_LOCAL_QUEUE_CANCEL_PREFIX) {
+                state::with_state(|state| state.local_queue.retain(|item| item.id != id));
+                rerender();
+            }
+        }
         EVENT_LIBRARY_REFRESH => library::refresh().await,
         EVENT_PL_CREATE => state::with_state(|state| {
             state.playlist_editor = Some(PlaylistEditor::default());
@@ -505,85 +519,148 @@ async fn start_local() {
         state::with_state(|state| state.status = "曲名不能为空。".to_string());
         return;
     }
-    let source_kbps = if audio.duration_ms > 0 {
-        (audio.size.saturating_mul(8) / u64::from(audio.duration_ms)) as u32
-    } else {
-        0
-    };
-    let mut audio_path = audio.path;
-    let mut temp_directory = None;
-    // Never "upscale" a file that is already below the selected bitrate.
-    let compress = snapshot.local_audio_bitrate != audio::ORIGINAL
-        && (source_kbps == 0 || snapshot.local_audio_bitrate < source_kbps);
-    if compress {
-        let directory = artwork::unique_output_directory("local-audio");
-        let compressed = directory.join("audio.mp3");
-        state::with_state(|state| state.status = "正在压缩音频，请稍候…".to_string());
-        rerender();
-        let compressed_result = std::fs::create_dir_all(&directory)
-            .map_err(|error| format!("无法创建压缩目录：{error}"))
-            .and_then(|_| {
-                audio::compress(
-                    Path::new(&audio_path),
-                    &compressed,
-                    snapshot.local_audio_bitrate,
-                )
-            });
-        match compressed_result {
-            Ok(()) => {
-                audio_path = compressed.to_string_lossy().into_owned();
-                temp_directory = Some(std::sync::Arc::new(import::TempDirectory(directory)));
-            }
-            Err(error) => {
-                let _ = std::fs::remove_dir_all(&directory);
-                state::with_state(|state| {
-                    state.status = format!("音频压缩失败，将导入原文件：{error}");
-                });
-            }
-        }
-    }
-    let mut assets = vec![import::ImportAsset::audio(audio_path)];
-    let mut palette = artwork::Palette::default();
-    if let Some(cover) = snapshot.cover {
-        let output = artwork::unique_output_directory("local-artwork");
-        match artwork::prepare(Path::new(&cover.path), &output) {
-            Ok(prepared) => {
-                palette = prepared.palette;
-                assets.push(import::ImportAsset::cover(prepared.cover_path));
-            }
-            Err(error) => {
-                tracing::warn!(error = %error, "local cover processing skipped");
-                state::with_state(|state| {
-                    state.status = format!("封面处理失败，将仅导入音频：{error}");
-                });
-            }
-        }
-    }
-    if let Some(lyrics) = snapshot.lyrics {
-        assets.push(import::ImportAsset::lyrics(lyrics.path, lyrics.format));
-    }
     let artists = if snapshot.artist.trim().is_empty() {
         Vec::new()
     } else {
         vec![snapshot.artist.trim().to_string()]
     };
-    let name = snapshot.track_name.trim().to_string();
-    state::with_state(|state| state.import_title = name.clone());
-    let result = import::start(import::ImportRequest {
-        addr: snapshot.selected_addr,
-        track_id: local_track_id(),
-        name,
+    let (lyrics_path, lyrics_format) = match &snapshot.lyrics {
+        Some(lyrics) => (Some(lyrics.path.clone()), lyrics.format),
+        None => (None, "lrc"),
+    };
+    let track = state::LocalQueuedTrack {
+        id: local_track_id(),
+        name: snapshot.track_name.trim().to_string(),
         artists,
         album: snapshot.album.trim().to_string(),
         duration_ms: snapshot.duration_ms,
-        palette,
-        assets,
-        temp_directory,
-    })
+        audio_path: audio.path,
+        cover_path: snapshot.cover.as_ref().map(|cover| cover.path.clone()),
+        lyrics_path,
+        lyrics_format,
+        source_dirs: Vec::new(),
+    };
+    state::with_state(|state| {
+        state.status = "已加入上传列表。".to_string();
+        state.local_queue.push(track);
+    });
+    import::drive_local_queue().await;
+}
+
+async fn pick_zip() {
+    let result = dialog::pick_file(
+        PickConfig {
+            read: false,
+            copy_to: Some("media".to_string()),
+        },
+        FilterConfig {
+            multiple: false,
+            extensions: vec!["zip".to_string()],
+            default_directory: String::new(),
+            default_file_name: String::new(),
+        },
+    )
     .await;
-    if let Err(error) = result {
-        state::with_state(|state| state.status = format!("无法开始导入：{error}"));
+    let picked = match result {
+        Ok(result) if !result.name.is_empty() => result,
+        Ok(_) => return,
+        Err(error) => {
+            state::with_state(|state| state.status = format!("无法选择文件：{error}"));
+            return;
+        }
+    };
+    let path = format!("media/{}", picked.name);
+    match queue_zip(Path::new(&path)) {
+        Ok(tracks) => {
+            let count = tracks.len();
+            state::with_state(|state| {
+                state.status = format!("已加入上传列表：{count} 首。");
+                state.local_queue.extend(tracks);
+            });
+            import::drive_local_queue().await;
+        }
+        Err(error) => state::with_state(|state| state.status = error),
     }
+}
+
+const MAX_ZIP_ENTRIES: usize = 200;
+
+/// Reads a ZIP that must be flat and hold nothing but MP3 files, and returns its tracks.
+fn queue_zip(path: &Path) -> Result<Vec<state::LocalQueuedTrack>, String> {
+    let file = std::fs::File::open(path).map_err(|error| format!("无法打开 ZIP：{error}"))?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|_| "ZIP 文件不规范".to_string())?;
+    if archive.len() == 0 {
+        return Err("ZIP 文件不规范：里面没有文件".to_string());
+    }
+    if archive.len() > MAX_ZIP_ENTRIES {
+        return Err(format!("ZIP 内文件过多（最多 {MAX_ZIP_ENTRIES} 首）"));
+    }
+    // Only files, directly at the root: no folders and nothing else in the archive.
+    for index in 0..archive.len() {
+        let entry = archive
+            .by_index(index)
+            .map_err(|_| "ZIP 文件不规范".to_string())?;
+        let name = entry.name().to_string();
+        if entry.is_dir() || name.contains('/') || name.contains('\\') || name.starts_with('.') {
+            return Err("ZIP 文件不规范：只能包含音频文件，不能有文件夹".to_string());
+        }
+    }
+    let directory = artwork::unique_output_directory("zip-import");
+    std::fs::create_dir_all(&directory)
+        .map_err(|error| format!("无法创建解压目录：{error}"))?;
+    let owner = std::sync::Arc::new(import::TempDirectory(directory.clone()));
+    let mut tracks = Vec::new();
+    for index in 0..archive.len() {
+        let mut entry = archive
+            .by_index(index)
+            .map_err(|_| "ZIP 文件不规范".to_string())?;
+        let name = entry.name().to_string();
+        let output = directory.join(&name);
+        let mut bytes = Vec::new();
+        entry
+            .read_to_end(&mut bytes)
+            .map_err(|error| format!("无法读取 ZIP 内的 {name}：{error}"))?;
+        std::fs::write(&output, &bytes)
+            .map_err(|error| format!("无法写入解压文件：{error}"))?;
+        if !crate::sniff::is_mp3(&output).unwrap_or(false) {
+            let _ = std::fs::remove_dir_all(&directory);
+            return Err(format!("ZIP 文件不规范：{name} 不是 MP3 音频"));
+        }
+        let id3::EmbeddedMedia { tags, cover, lyrics } = id3::read_media(&output);
+        let duration_ms = mp3_duration::from_path(&output)
+            .ok()
+            .map(|duration| duration.as_millis().min(u128::from(u32::MAX)) as u32)
+            .unwrap_or(0);
+        let stem = name
+            .rsplit_once('.')
+            .map(|(stem, _)| stem.to_string())
+            .unwrap_or_else(|| name.clone());
+        let cover_path = cover.and_then(store_embedded_cover).map(|file| file.path);
+        let lyrics_path = lyrics
+            .and_then(|lyrics| store_embedded_lyrics(lyrics, duration_ms))
+            .map(|file| file.path);
+        let artist = tags.artist.unwrap_or_default();
+        tracks.push(state::LocalQueuedTrack {
+            id: local_track_id(),
+            name: tags
+                .title
+                .filter(|title| !title.trim().is_empty())
+                .unwrap_or(stem),
+            artists: if artist.trim().is_empty() {
+                Vec::new()
+            } else {
+                vec![artist.trim().to_string()]
+            },
+            album: tags.album.unwrap_or_default(),
+            duration_ms,
+            audio_path: output.to_string_lossy().into_owned(),
+            cover_path,
+            lyrics_path,
+            lyrics_format: "lrc",
+            source_dirs: vec![owner.clone()],
+        });
+    }
+    Ok(tracks)
 }
 
 fn search_cloud() {
@@ -710,6 +787,7 @@ async fn start_cloud_song(song: state::CloudSong, snapshot: UiState) {
             palette: prepared.palette,
             assets: prepared.assets,
             temp_directory,
+            extra_dirs: Vec::new(),
         });
     });
     rerender();
@@ -1422,7 +1500,11 @@ fn local_tab(state: &UiState) -> View {
         }
     };
     let Some(_) = &state.audio else {
-        return audio;
+        let mut view = stack(14).child(audio).child(zip_card());
+        if let Some(queue) = local_queue_card(state) {
+            view = view.child(queue);
+        }
+        return view;
     };
     let details = card()
         .child(heading("歌曲信息", 15))
@@ -1480,12 +1562,52 @@ fn local_tab(state: &UiState) -> View {
         .on(On::Click, EVENT_START_LOCAL)
         .disabled_if(import_blocked(state) || state.track_name.trim().is_empty())
         .child(View::new(Kind::Span, Some("导入到手表")));
-    stack(14)
+    let mut layout = stack(14)
         .child(audio)
         .child(details)
         .child(quality)
-        .child(extras)
-        .child(start)
+        .child(extras);
+    if let Some(queue) = local_queue_card(state) {
+        layout = layout.child(queue);
+    }
+    layout.child(start).child(zip_card())
+}
+
+fn zip_card() -> View {
+    card()
+        .child(heading("批量导入", 15))
+        .child(line(
+            "ZIP 里只能有 MP3 文件，不能包含文件夹，否则视为不规范",
+            12,
+            tone::MUTED,
+        ))
+        .child(button("选择 ZIP 文件", EVENT_PICK_ZIP, "soft", "gray", "2"))
+}
+
+fn local_queue_card(state: &UiState) -> Option<View> {
+    if state.local_queue.is_empty() {
+        return None;
+    }
+    let mut view = card().child(heading("上传列表", 15));
+    for item in &state.local_queue {
+        view = view.child(
+            row()
+                .child(
+                    stack(2)
+                        .grow()
+                        .child(title(&item.name, 14))
+                        .child(line("等待上传", 12, tone::MUTED)),
+                )
+                .child(button(
+                    "取消",
+                    &format!("{EVENT_LOCAL_QUEUE_CANCEL_PREFIX}{}", item.id),
+                    "soft",
+                    "gray",
+                    "2",
+                )),
+        );
+    }
+    Some(view)
 }
 
 fn local_quality_select(bitrate: u32) -> View {
@@ -1501,6 +1623,7 @@ fn local_quality_select(bitrate: u32) -> View {
         .child(option("128 kbps · 高音质", audio::HIGH))
         .child(option("96 kbps · 中音质", audio::STANDARD))
         .child(option("64 kbps · 低音质", audio::SMALL))
+        .child(option("32 kbps · 极低音质", audio::TINY))
 }
 
 /// What the file will weigh after the selected compression.
@@ -1781,11 +1904,16 @@ fn duration_text(duration_ms: u32) -> String {
     format!("{}:{:02}", duration_ms / 60_000, duration_ms / 1_000 % 60)
 }
 
+static LOCAL_TRACK_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn local_track_id() -> u64 {
-    SystemTime::now()
+    let millis = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
-        .as_millis() as u64
+        .as_millis() as u64;
+    // Files queued together share the same millisecond; the counter keeps them apart.
+    let sequence = LOCAL_TRACK_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    millis.saturating_mul(1000).saturating_add(sequence % 1000)
 }
 
 fn qr_image_url(value: &str) -> String {
@@ -1814,7 +1942,7 @@ mod tests {
         state.cloud_queue.push(import::ImportRequest {
             addr: "watch".into(), track_id: 2, name: "second".into(),
             artists: vec![], album: String::new(), duration_ms: 0,
-            palette: artwork::Palette::default(), assets: vec![], temp_directory: None,
+            palette: artwork::Palette::default(), assets: vec![], temp_directory: None, extra_dirs: vec![],
         });
         let first = song(1, "first", "", "", 1);
         let second = song(2, "second", "", "", 1);
@@ -2036,5 +2164,68 @@ mod tests {
             let json = page(&state).to_json(&mut id);
             std::fs::write(format!("{dir}/{name}.json"), json.to_string()).unwrap();
         }
+    }
+
+    fn write_zip(path: &Path, entries: &[(&str, &[u8], bool)]) {
+        let file = std::fs::File::create(path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default();
+        for (name, bytes, directory) in entries {
+            if *directory {
+                zip.add_directory(*name, options).unwrap();
+            } else {
+                use std::io::Write;
+                zip.start_file(*name, options).unwrap();
+                zip.write_all(bytes).unwrap();
+            }
+        }
+        zip.finish().unwrap();
+    }
+
+    fn sample_mp3() -> Vec<u8> {
+        use rusty_mp3::{Mp3Encoder, Mp3EncoderConfig};
+        let pcm = vec![0.0f32; 2 * 8_000];
+        let mut encoder = Mp3Encoder::new(Mp3EncoderConfig {
+            bitrate_kbps: 64,
+            vbr_quality: None,
+        });
+        encoder.push_pcm_f32(&pcm, 2, 8_000).unwrap();
+        encoder.finish();
+        let mut bytes = Vec::new();
+        while let Ok(packet) = encoder.next_packet() {
+            bytes.extend_from_slice(&packet);
+        }
+        bytes
+    }
+
+    #[test]
+    fn zip_import_accepts_a_flat_archive_of_mp3s() {
+        let directory = artwork::unique_output_directory("zip-test");
+        std::fs::create_dir_all(&directory).unwrap();
+        let audio = sample_mp3();
+        let archive = directory.join("batch.zip");
+        write_zip(&archive, &[("one.mp3", &audio, false), ("two.mp3", &audio, false)]);
+        let tracks = queue_zip(&archive).unwrap();
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0].name, "one");
+        assert!(tracks.iter().all(|track| track.cover_path.is_none()));
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn zip_import_rejects_folders_and_non_audio() {
+        let directory = artwork::unique_output_directory("zip-reject-test");
+        std::fs::create_dir_all(&directory).unwrap();
+        let audio = sample_mp3();
+        let with_folder = directory.join("folder.zip");
+        write_zip(&with_folder, &[("music/one.mp3", &audio, false)]);
+        assert!(queue_zip(&with_folder).unwrap_err().contains("不规范"));
+        let with_text = directory.join("text.zip");
+        write_zip(&with_text, &[("one.mp3", &audio, false), ("readme.txt", b"hi", false)]);
+        assert!(queue_zip(&with_text).unwrap_err().contains("不规范"));
+        let with_dir = directory.join("dir.zip");
+        write_zip(&with_dir, &[("album/", b"", true)]);
+        assert!(queue_zip(&with_dir).unwrap_err().contains("不规范"));
+        let _ = std::fs::remove_dir_all(directory);
     }
 }

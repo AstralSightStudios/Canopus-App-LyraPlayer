@@ -35,6 +35,7 @@ impl event::Guest for LyraImportPlugin {
                 if event_payload == import::STALL_TIMER_PAYLOAD {
                     import::check_stall();
                     import::drive_queue().await;
+                    import::drive_local_queue().await;
                     ui::rerender();
                 }
             }
@@ -66,6 +67,7 @@ impl plugin_connect::Guest for LyraImportPlugin {
                 library::on_frame(&device_addr, &frame).await;
             }
             import::drive_queue().await;
+            import::drive_local_queue().await;
             ui::rerender();
         }
     }
@@ -80,7 +82,11 @@ impl lifecycle::Guest for LyraImportPlugin {
             .init();
         connect::refresh_devices().await;
         let restored = state::load_netease_session();
+        let saved_bitrate = state::load_audio_bitrate();
         state::with_state(|state| {
+            if let Some(bitrate) = saved_bitrate {
+                state.local_audio_bitrate = bitrate;
+            }
             state.netease_audio_bitrate =
                 netease::normalized_audio_bitrate(state.netease_audio_bitrate);
             if let Ok(Some(cookie)) = &restored {

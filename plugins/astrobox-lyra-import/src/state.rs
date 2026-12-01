@@ -7,6 +7,31 @@ const NETEASE_SESSION_DIR: &str = "data";
 const NETEASE_SESSION_PATH: &str = "data/netease-session.cookie";
 const NETEASE_SESSION_TMP: &str = "data/netease-session.cookie.tmp";
 const MAX_SESSION_BYTES: usize = 64 * 1024;
+const SETTINGS_PATH: &str = "data/settings.json";
+
+#[derive(Default, serde::Deserialize, serde::Serialize)]
+struct Settings {
+    #[serde(default)]
+    audio_bitrate: u32,
+}
+
+/// The compression choice is remembered so a new page or a new file starts with it.
+pub fn load_audio_bitrate() -> Option<u32> {
+    let bytes = fs::read(SETTINGS_PATH).ok()?;
+    let settings: Settings = serde_json::from_slice(&bytes).ok()?;
+    Some(crate::audio::normalized(settings.audio_bitrate))
+}
+
+pub fn save_audio_bitrate(bitrate: u32) -> Result<(), String> {
+    fs::create_dir_all(NETEASE_SESSION_DIR)
+        .map_err(|error| format!("无法创建设置目录：{error}"))?;
+    let settings = Settings {
+        audio_bitrate: crate::audio::normalized(bitrate),
+    };
+    let bytes =
+        serde_json::to_vec(&settings).map_err(|error| format!("无法编码设置：{error}"))?;
+    fs::write(SETTINGS_PATH, bytes).map_err(|error| format!("无法保存设置：{error}"))
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct DeviceInfo {
@@ -22,6 +47,22 @@ pub struct SelectedFile {
     pub duration_ms: u32,
     /// Detected from the file's content: "mp3", "jpeg", "png", "json" or "lrc".
     pub format: &'static str,
+}
+
+#[derive(Clone, Debug)]
+pub struct LocalQueuedTrack {
+    /// Identifies the row in the upload list; used by its cancel button.
+    pub id: u64,
+    pub name: String,
+    pub artists: Vec<String>,
+    pub album: String,
+    pub duration_ms: u32,
+    pub audio_path: String,
+    pub cover_path: Option<String>,
+    pub lyrics_path: Option<String>,
+    pub lyrics_format: &'static str,
+    /// Directories the queued files live in; removed once the item is dropped.
+    pub source_dirs: Vec<std::sync::Arc<crate::import::TempDirectory>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -103,6 +144,11 @@ pub struct UiState {
     pub lyrics_embedded: bool,
     /// Bitrate the local import is compressed to; 0 keeps the original.
     pub local_audio_bitrate: u32,
+    /// Local imports waiting for their turn; the running one is not in here.
+    pub local_queue: Vec<LocalQueuedTrack>,
+    pub local_driving: bool,
+    /// Queue id of the local import that is being transferred.
+    pub local_current: Option<u64>,
     pub track_name: String,
     pub artist: String,
     pub album: String,
