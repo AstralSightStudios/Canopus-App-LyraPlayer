@@ -919,7 +919,10 @@ fn queue_zip(path: &Path) -> Result<Vec<state::LocalQueuedTrack>, String> {
         let entry = archive
             .by_index(index)
             .map_err(|_| "ZIP 文件不规范".to_string())?;
-        let name = entry.name().to_string();
+        let name = entry
+            .name()
+            .map_err(|_| "ZIP 文件不规范".to_string())?
+            .to_string();
         if is_archive_noise(&name) {
             continue;
         }
