@@ -2,7 +2,7 @@
 
 [package]
 name = "astrobox-plugin-lyra-import"
-version = "0.7.3"
+version = "0.8.1"
 edition = "2024"
 license = "MIT"
 
@@ -14,15 +14,17 @@ wit-bindgen = { version = "0.63.0", features = ["async", "async-spawn"] }
 futures = { version = "0.3", default-features = false, features = ["alloc"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-base64 = "0.22"
+base64 = "0.23"
 lyra-protocol = { path = "../../crates/lyra-protocol" }
 lyra-transfer = { path = "../../crates/lyra-transfer" }
-aes = "0.8"
-cipher = { version = "0.4", features = ["block-padding"] }
-md-5 = "0.10"
-num-bigint = "0.4"
+aes = "0.9"
+cipher = "0.5"
+md-5 = "0.11"
+num-bigint = "0.5"
 mp3-duration = "0.1"
-qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+rusty_mp3 = "1.2"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+qrcode = { version = "0.15", default-features = false, features = ["svg"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 waki = "0.5.1"
 tracing = "0.1"

@@ -13,14 +13,23 @@ use crate::astrobox::psys_host_v4::{
 };
 use crate::state::{self, NeteaseView, PlaylistEditor, Tab, UiState};
 use crate::view::{Kind, On, View};
-use crate::{artwork, connect, id3, import, library, netease};
+use crate::{artwork, audio, connect, id3, import, library, netease};
 
 const EVENT_TAB_PREFIX: &str = "action:tab.";
 const EVENT_PICK_AUDIO: &str = "action:file.audio";
+const EVENT_PICK_ZIP: &str = "action:file.zip";
 const EVENT_PICK_COVER: &str = "action:file.cover";
 const EVENT_PICK_LYRICS: &str = "action:file.lyrics";
 const EVENT_REFRESH: &str = "action:devices.refresh";
-const EVENT_START_LOCAL: &str = "action:import.local";
+const EVENT_LOCAL_ADD: &str = "action:local.queue.add";
+const EVENT_LOCAL_ADD_ALL: &str = "action:local.queue.add-all";
+const EVENT_START_QUEUE: &str = "action:local.queue.start";
+const EVENT_CANCEL_EDIT: &str = "action:local.queue.cancel-edit";
+/// `action:local.queue.edit.<queue id>`
+const EVENT_LOCAL_EDIT_PREFIX: &str = "action:local.queue.edit.";
+const EVENT_ZIP_SELECT: &str = "input:zip.track";
+/// `action:local.queue.cancel.<queue id>`
+const EVENT_LOCAL_QUEUE_CANCEL_PREFIX: &str = "action:local.queue.cancel.";
 const EVENT_CANCEL: &str = "action:import.cancel";
 const EVENT_DISMISS: &str = "action:import.dismiss";
 const EVENT_DEVICE: &str = "input:device";
@@ -29,6 +38,9 @@ const EVENT_ARTIST: &str = "input:artist";
 const EVENT_ALBUM: &str = "input:album";
 const EVENT_QUERY: &str = "input:netease.query";
 const EVENT_AUDIO_QUALITY: &str = "input:netease.audio-quality";
+const EVENT_LOCAL_QUALITY: &str = "input:local.audio-quality";
+/// Pseudo value of the "for all" quality picker when the ZIP's songs differ.
+const MIXED_BITRATE: &str = "mixed";
 const EVENT_SEARCH_CLOUD: &str = "action:netease.search";
 const EVENT_LOAD_PLAYLISTS: &str = "action:netease.playlists";
 const EVENT_CLOSE_PLAYLIST: &str = "action:netease.playlist.close";
@@ -135,6 +147,7 @@ pub async fn on_event(event_id: &str, payload: &str) {
             }
         }
         EVENT_PICK_AUDIO => pick_asset("audio", &["mp3"]).await,
+        EVENT_PICK_ZIP => pick_zip().await,
         EVENT_PICK_COVER => pick_asset("cover", &["jpg", "jpeg", "png"]).await,
         EVENT_PICK_LYRICS => pick_asset("lyrics", &["lrc", "json", "txt"]).await,
         EVENT_REFRESH => {
@@ -153,7 +166,43 @@ pub async fn on_event(event_id: &str, payload: &str) {
                 state.netease_audio_bitrate = netease::normalized_audio_bitrate(bitrate);
             });
         }
-        EVENT_START_LOCAL => start_local().await,
+        EVENT_LOCAL_QUALITY => {
+            // The "mixed" entry only reports that the songs differ; picking it changes nothing.
+            if value != MIXED_BITRATE {
+                let bitrate = audio::normalized(value.parse().unwrap_or(audio::DEFAULT));
+                state::with_state(|state| {
+                    let whole_zip = !state.zip_tracks.is_empty()
+                        && state.zip_index.is_none()
+                        && state.editing_local.is_none();
+                    if whole_zip {
+                        state.local_audio_bitrate = bitrate;
+                        for track in &mut state.zip_tracks {
+                            track.bitrate = bitrate;
+                        }
+                    } else {
+                        state.editor_bitrate = bitrate;
+                        if let Some(track) = state
+                            .zip_index
+                            .and_then(|index| state.zip_tracks.get_mut(index))
+                        {
+                            track.bitrate = bitrate;
+                        }
+                        if let Some(track) = &mut state.editing_local {
+                            track.bitrate = bitrate;
+                        }
+                    }
+                });
+                if let Err(error) = state::save_audio_bitrate(bitrate) {
+                    state::with_state(|state| state.status = error);
+                }
+                rerender();
+            }
+        }
+        EVENT_LOCAL_ADD => add_to_queue().await,
+        EVENT_LOCAL_ADD_ALL => add_all_zip_tracks().await,
+        EVENT_START_QUEUE => import::drive_local_queue().await,
+        EVENT_CANCEL_EDIT => cancel_edit(),
+        EVENT_ZIP_SELECT => select_zip_entry(&value),
         EVENT_SEARCH_CLOUD => search_cloud(),
         EVENT_LOAD_PLAYLISTS => load_playlists(),
         EVENT_CLOSE_PLAYLIST => state::with_state(|state| {
@@ -186,6 +235,22 @@ pub async fn on_event(event_id: &str, payload: &str) {
                 state.status.clear();
             }
         }),
+        event if event.starts_with(EVENT_LOCAL_EDIT_PREFIX) => {
+            if let Some(id) = id(event, EVENT_LOCAL_EDIT_PREFIX) {
+                edit_local_item(id);
+            }
+        }
+        event if event.starts_with(EVENT_LOCAL_QUEUE_CANCEL_PREFIX) => {
+            if let Some(id) = id(event, EVENT_LOCAL_QUEUE_CANCEL_PREFIX) {
+                state::with_state(|state| {
+                    let before = state.local_queue.len();
+                    state.local_queue.retain(|item| item.id != id);
+                    let removed = before - state.local_queue.len();
+                    state.local_batch_total = state.local_batch_total.saturating_sub(removed);
+                });
+                rerender();
+            }
+        }
         EVENT_LIBRARY_REFRESH => library::refresh().await,
         EVENT_PL_CREATE => state::with_state(|state| {
             state.playlist_editor = Some(PlaylistEditor::default());
@@ -295,7 +360,12 @@ fn dialog_buttons(cancel: &str, confirm: &str) -> Vec<DialogButton> {
 }
 
 async fn confirm(title: &str, content: String, confirm: &str) -> bool {
-    dialog::show_dialog(
+    // The menu can deliver the same click twice; only the first one opens a dialog.
+    if state::with_state(|state| state.confirm_open) {
+        return false;
+    }
+    state::with_state(|state| state.confirm_open = true);
+    let confirmed = dialog::show_dialog(
         DialogType::Alert,
         DialogStyle::System,
         DialogInfo {
@@ -306,13 +376,29 @@ async fn confirm(title: &str, content: String, confirm: &str) -> bool {
     )
     .await
     .clicked_btn_id
-        == "confirm"
+        == "confirm";
+    state::with_state(|state| state.confirm_open = false);
+    confirmed
 }
 
 async fn confirm_delete(track_id: u64, track_name: &str) {
+    // A duplicate click must not ask a second time while the first delete is still running.
+    let snapshot = state::snapshot();
+    if snapshot.library_busy || snapshot.deleting_tracks.contains(&track_id) {
+        return;
+    }
+    state::with_state(|state| state.deleting_tracks.push(track_id));
     let content = format!("确定从手表删除《{track_name}》吗？音频、封面、背景和歌词都会被永久删除。");
     if confirm("删除歌曲", content, "删除").await {
         library::delete_track(track_id).await;
+        // The request was refused before it started; allow deleting the song again.
+        state::with_state(|state| {
+            if !state.library_busy {
+                state.deleting_tracks.retain(|id| *id != track_id);
+            }
+        });
+    } else {
+        state::with_state(|state| state.deleting_tracks.retain(|id| *id != track_id));
     }
 }
 
@@ -349,13 +435,35 @@ async fn pick_asset(kind: &str, extensions: &[&str]) {
         }
     };
     let path = format!("media/{}", result.name);
+    if kind == "audio" {
+        state::with_state(|state| state.status = "正在读取 MP3 文件…".to_string());
+        rerender();
+    }
     let inspected = import::inspect_file(&path, &result.name, kind);
     // On Android the name is a content URI segment such as "audio%3A1000012345",
     // so the file's own tags are the only meaningful source for these fields.
-    let tags = match &inspected {
-        Ok(selected) if kind == "audio" => id3::read_tags(Path::new(&selected.path)),
-        _ => id3::TrackTags::default(),
+    let media = match &inspected {
+        Ok(selected) if kind == "audio" => id3::read_media(Path::new(&selected.path)),
+        _ => id3::EmbeddedMedia::default(),
     };
+    let (use_embedded_cover, use_embedded_lyrics) = state::with_state(|state| {
+        (
+            state.cover_embedded || state.cover.is_none(),
+            state.lyrics_embedded || state.lyrics.is_none(),
+        )
+    });
+    let embedded_cover = if use_embedded_cover {
+        media.cover.and_then(store_embedded_cover)
+    } else {
+        None
+    };
+    let embedded_lyrics = match &inspected {
+        Ok(selected) if kind == "audio" && use_embedded_lyrics => media
+            .lyrics
+            .and_then(|lyrics| store_embedded_lyrics(lyrics, selected.duration_ms)),
+        _ => None,
+    };
+    let tags = media.tags;
     match inspected {
         Ok(selected) => state::with_state(|state| {
             if kind == "audio" {
@@ -369,14 +477,49 @@ async fn pick_asset(kind: &str, extensions: &[&str]) {
                         .unwrap_or(&selected.name)
                         .to_string()
                 });
+                // A standalone file is not part of the ZIP being edited, but files
+                // that a queued song still points at must not be deleted.
+                let keep_previous_files =
+                    !state.zip_tracks.is_empty() || state.editing_local.is_some();
+                state.zip_tracks.clear();
+                state.zip_index = None;
                 state.artist = tags.artist.unwrap_or_default();
                 state.album = tags.album.unwrap_or_default();
                 state.duration_ms = selected.duration_ms;
                 state.audio = Some(selected);
+
+                // Embedded artwork and lyrics are used unless the user picked
+                // their own after the previous song.
+                if state.cover_embedded || state.cover.is_none() {
+                    if keep_previous_files {
+                        state.cover = None;
+                    } else {
+                        remove_embedded(&mut state.cover);
+                    }
+                    state.cover = embedded_cover;
+                    state.cover_embedded = state.cover.is_some();
+                }
+                if state.lyrics_embedded || state.lyrics.is_none() {
+                    if keep_previous_files {
+                        state.lyrics = None;
+                    } else {
+                        remove_embedded(&mut state.lyrics);
+                    }
+                    state.lyrics = embedded_lyrics;
+                    state.lyrics_embedded = state.lyrics.is_some();
+                }
             } else if kind == "cover" {
+                if state.cover_embedded {
+                    remove_embedded(&mut state.cover);
+                }
                 state.cover = Some(selected);
+                state.cover_embedded = false;
             } else {
+                if state.lyrics_embedded {
+                    remove_embedded(&mut state.lyrics);
+                }
                 state.lyrics = Some(selected);
+                state.lyrics_embedded = false;
             }
             state.status.clear();
         }),
@@ -384,7 +527,53 @@ async fn pick_asset(kind: &str, extensions: &[&str]) {
     }
 }
 
-async fn start_local() {
+/// Drops a previously extracted file; manually picked files are left alone
+/// because their copies already live in `media/`.
+fn remove_embedded(file: &mut Option<state::SelectedFile>) {
+    if let Some(file) = file.take() {
+        let _ = std::fs::remove_file(&file.path);
+    }
+}
+
+fn store_embedded_cover(cover: id3::EmbeddedCover) -> Option<state::SelectedFile> {
+    let (extension, format) = match cover.kind {
+        crate::sniff::ImageFormat::Jpeg => ("jpg", "jpeg"),
+        crate::sniff::ImageFormat::Png => ("png", "png"),
+    };
+    let directory = artwork::unique_output_directory("embedded-cover");
+    std::fs::create_dir_all(&directory).ok()?;
+    let path = directory.join(format!("cover.{extension}"));
+    std::fs::write(&path, &cover.bytes).ok()?;
+    Some(state::SelectedFile {
+        name: "内嵌封面".to_string(),
+        path: path.to_string_lossy().into_owned(),
+        size: cover.bytes.len() as u64,
+        duration_ms: 0,
+        format,
+    })
+}
+
+fn store_embedded_lyrics(
+    lyrics: id3::EmbeddedLyrics,
+    duration_ms: u32,
+) -> Option<state::SelectedFile> {
+    let bytes = crate::lyrics::embedded_to_lrc(&lyrics.text, lyrics.timed, duration_ms)?;
+    let directory = artwork::unique_output_directory("embedded-lyrics");
+    std::fs::create_dir_all(&directory).ok()?;
+    let path = directory.join("lyrics.lrc");
+    std::fs::write(&path, &bytes).ok()?;
+    Some(state::SelectedFile {
+        name: "内嵌歌词".to_string(),
+        path: path.to_string_lossy().into_owned(),
+        size: bytes.len() as u64,
+        duration_ms: 0,
+        format: "lrc",
+    })
+}
+
+/// Puts the song in the editor into the upload list, reusing the queue row it
+/// came from when the user is editing one.
+async fn add_to_queue() {
     let snapshot = state::snapshot();
     let Some(audio) = snapshot.audio else {
         state::with_state(|state| state.status = "请先选择 MP3。".to_string());
@@ -394,48 +583,425 @@ async fn start_local() {
         state::with_state(|state| state.status = "曲名不能为空。".to_string());
         return;
     }
-    let mut assets = vec![import::ImportAsset::audio(audio.path)];
-    let mut palette = artwork::Palette::default();
-    if let Some(cover) = snapshot.cover {
-        let output = artwork::unique_output_directory("local-artwork");
-        match artwork::prepare(Path::new(&cover.path), &output) {
-            Ok(prepared) => {
-                palette = prepared.palette;
-                assets.push(import::ImportAsset::cover(prepared.cover_path));
-            }
-            Err(error) => {
-                tracing::warn!(error = %error, "local cover processing skipped");
-                state::with_state(|state| {
-                    state.status = format!("封面处理失败，将仅导入音频：{error}");
-                });
-            }
-        }
-    }
-    if let Some(lyrics) = snapshot.lyrics {
-        assets.push(import::ImportAsset::lyrics(lyrics.path, lyrics.format));
-    }
+    let zip_pick = snapshot
+        .zip_index
+        .and_then(|index| snapshot.zip_tracks.get(index));
     let artists = if snapshot.artist.trim().is_empty() {
         Vec::new()
     } else {
         vec![snapshot.artist.trim().to_string()]
     };
-    let name = snapshot.track_name.trim().to_string();
-    state::with_state(|state| state.import_title = name.clone());
-    let result = import::start(import::ImportRequest {
-        addr: snapshot.selected_addr,
-        track_id: local_track_id(),
-        name,
+    let (lyrics_path, lyrics_format) = match &snapshot.lyrics {
+        Some(lyrics) => (Some(lyrics.path.clone()), lyrics.format),
+        None => (None, "lrc"),
+    };
+    let source_dirs = snapshot
+        .editing_local
+        .as_ref()
+        .or(zip_pick)
+        .map(|track| track.source_dirs.clone())
+        .unwrap_or_default();
+    let id = snapshot
+        .editing_local
+        .as_ref()
+        .or(zip_pick)
+        .map(|track| track.id)
+        .unwrap_or_else(local_track_id);
+    let bitrate = audio::normalized(snapshot.editor_bitrate);
+    // Renaming a queued song keeps the copy that was already compressed for it; a new
+    // audio file or another bitrate throws that copy away.
+    let reusable = snapshot.editing_local.as_ref().filter(|track| {
+        track.prepared && track.bitrate == bitrate && track.audio_path == audio.path
+    });
+    let track = state::LocalQueuedTrack {
+        id,
+        name: snapshot.track_name.trim().to_string(),
         artists,
         album: snapshot.album.trim().to_string(),
         duration_ms: snapshot.duration_ms,
-        palette,
-        assets,
-        temp_directory: None,
-    })
-    .await;
-    if let Err(error) = result {
-        state::with_state(|state| state.status = format!("无法开始导入：{error}"));
+        audio_path: audio.path,
+        size: audio.size,
+        cover_path: snapshot.cover.as_ref().map(|cover| cover.path.clone()),
+        lyrics_path,
+        lyrics_format,
+        bitrate,
+        source_dirs,
+        prepared: reusable.is_some(),
+        prepared_audio: reusable.and_then(|track| track.prepared_audio.clone()),
+        prepared_dir: reusable.and_then(|track| track.prepared_dir.clone()),
+    };
+    let start = state::with_state(|state| {
+        state.status = "已添加到上传列表。".to_string();
+        if !state.active && state.local_queue.is_empty() {
+            state.local_batch_total = 1;
+            state.local_batch_done = 0;
+        } else {
+            state.local_batch_total = state.local_batch_total.saturating_add(1);
+        }
+        state.local_queue.push(track);
+        state.editing_local = None;
+        state.editing_index = None;
+        let edited_zip_song = state.zip_index.take();
+        if let Some(index) = edited_zip_song {
+            // The song that was just queued leaves the dropdown; the next one takes its place.
+            let index = index.min(state.zip_tracks.len().saturating_sub(1));
+            state.zip_tracks.remove(index);
+            if state.zip_tracks.is_empty() {
+                clear_editor(state);
+            } else {
+                let index = index.min(state.zip_tracks.len() - 1);
+                state.zip_index = Some(index);
+                let next = state.zip_tracks[index].clone();
+                load_track_into_editor(state, &next);
+            }
+        } else {
+            clear_editor(state);
+        }
+        !state.active && !state.local_driving && !state.local_queue.is_empty()
+    });
+    rerender();
+    if start {
+        import::drive_local_queue().await;
+    } else if state::with_state(|state| state.active) {
+        // A transfer is running; get the newly queued song ready meanwhile.
+        import::precompress_next();
     }
+}
+
+/// Queues every song left in the ZIP with the bitrate chosen in the "for all" entry.
+async fn add_all_zip_tracks() {
+    let start = state::with_state(|state| {
+        if state.zip_tracks.is_empty() {
+            state.status = "请先选择 ZIP 文件。".to_string();
+            return false;
+        }
+        let bitrate = state.local_audio_bitrate;
+        let count = state.zip_tracks.len();
+        if !state.active && state.local_queue.is_empty() {
+            state.local_batch_total = count;
+            state.local_batch_done = 0;
+        } else {
+            state.local_batch_total = state.local_batch_total.saturating_add(count);
+        }
+        for mut track in state.zip_tracks.drain(..) {
+            track.bitrate = bitrate;
+            state.local_queue.push(track);
+        }
+        state.zip_index = None;
+        clear_editor(state);
+        state.status = format!("已添加 {count} 首到上传列表。");
+        !state.active && !state.local_driving && !state.local_queue.is_empty()
+    });
+    rerender();
+    if start {
+        import::drive_local_queue().await;
+    } else if state::with_state(|state| state.active) {
+        import::precompress_next();
+    }
+}
+
+/// Takes a queued song out of the list and into the editor.
+fn edit_local_item(item_id: u64) {
+    let taken = state::with_state(|state| {
+        let index = state
+            .local_queue
+            .iter()
+            .position(|track| track.id == item_id)?;
+        let track = state.local_queue.remove(index);
+        Some((index, track))
+    });
+    let Some((index, track)) = taken else { return };
+    state::with_state(|state| {
+        // The ZIP songs stay where they are: editing a queued song must not lose them.
+        state.zip_index = None;
+        state.editing_index = Some(index);
+        load_track_into_editor(state, &track);
+        state.editing_local = Some(track);
+        state.status = "修改后点击「保存修改」。".to_string();
+    });
+    rerender();
+}
+
+fn cancel_edit() {
+    state::with_state(|state| {
+        return_editing_to_queue(state);
+        clear_editor(state);
+        state.status.clear();
+    });
+    rerender();
+}
+
+/// Puts the song that was taken out for editing back where it sat in the queue.
+fn return_editing_to_queue(state: &mut UiState) {
+    if let Some(track) = state.editing_local.take() {
+        let index = state
+            .editing_index
+            .take()
+            .unwrap_or(state.local_queue.len())
+            .min(state.local_queue.len());
+        state.local_queue.insert(index, track);
+    }
+}
+
+/// Switches the editor between "for all songs" and one song of the ZIP.
+fn select_zip_entry(value: &str) {
+    state::with_state(|state| {
+        if state.zip_tracks.is_empty() {
+            return;
+        }
+        // Whatever was being edited goes back to the queue before the form is reused.
+        return_editing_to_queue(state);
+        if value == "all" {
+            state.zip_index = None;
+            clear_editor(state);
+            return;
+        }
+        let Ok(index) = value.parse::<usize>() else {
+            return;
+        };
+        if index >= state.zip_tracks.len() {
+            return;
+        }
+        state.zip_index = Some(index);
+        let track = state.zip_tracks[index].clone();
+        load_track_into_editor(state, &track);
+    });
+    rerender();
+}
+
+/// Fills the form from a track that already carries its files on disk.
+fn load_track_into_editor(state: &mut UiState, track: &state::LocalQueuedTrack) {
+    state.track_name = track.name.clone();
+    state.artist = track.artists.join(" / ");
+    state.album = track.album.clone();
+    state.duration_ms = track.duration_ms;
+    state.editor_bitrate = audio::normalized(track.bitrate);
+    state.audio = Some(state::SelectedFile {
+        name: Path::new(&track.audio_path)
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| track.name.clone()),
+        path: track.audio_path.clone(),
+        size: std::fs::metadata(&track.audio_path)
+            .map(|meta| meta.len())
+            .unwrap_or(0),
+        duration_ms: track.duration_ms,
+        format: "mp3",
+    });
+    state.cover = track
+        .cover_path
+        .as_deref()
+        .and_then(|path| file_from_path(path, 0, "jpeg"));
+    state.cover_embedded = track
+        .cover_path
+        .as_deref()
+        .is_some_and(|path| path.contains("embedded-cover"));
+    state.lyrics = track
+        .lyrics_path
+        .as_deref()
+        .and_then(|path| file_from_path(path, 0, track.lyrics_format));
+    state.lyrics_embedded = track
+        .lyrics_path
+        .as_deref()
+        .is_some_and(|path| path.contains("embedded-lyrics"));
+}
+
+/// Empty form; the files themselves are owned by the queue entry or the ZIP.
+fn clear_editor(state: &mut UiState) {
+    state.audio = None;
+    state.cover = None;
+    state.lyrics = None;
+    state.cover_embedded = false;
+    state.lyrics_embedded = false;
+    state.track_name.clear();
+    state.artist.clear();
+    state.album.clear();
+    state.duration_ms = 0;
+}
+
+fn file_from_path(path: &str, duration_ms: u32, fallback: &'static str) -> Option<state::SelectedFile> {
+    let extension = Path::new(path)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(|extension| extension.to_ascii_lowercase());
+    let format = match extension.as_deref() {
+        Some("mp3") => "mp3",
+        Some("jpg") | Some("jpeg") => "jpeg",
+        Some("png") => "png",
+        Some("json") => "json",
+        Some("lrc") => "lrc",
+        _ => fallback,
+    };
+    Some(state::SelectedFile {
+        name: Path::new(path)
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.to_string()),
+        path: path.to_string(),
+        size: std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0),
+        duration_ms,
+        format,
+    })
+}
+
+async fn pick_zip() {
+    let result = dialog::pick_file(
+        PickConfig {
+            read: false,
+            copy_to: Some("media".to_string()),
+        },
+        FilterConfig {
+            multiple: false,
+            extensions: vec!["zip".to_string()],
+            default_directory: String::new(),
+            default_file_name: String::new(),
+        },
+    )
+    .await;
+    let picked = match result {
+        Ok(result) if !result.name.is_empty() => result,
+        Ok(_) => return,
+        Err(error) => {
+            state::with_state(|state| state.status = format!("无法选择文件：{error}"));
+            return;
+        }
+    };
+    let path = format!("media/{}", picked.name);
+    state::with_state(|state| state.status = "正在导入 ZIP 文件…".to_string());
+    rerender();
+    match queue_zip(Path::new(&path)) {
+        Ok(tracks) => {
+            let count = tracks.len();
+            state::with_state(|state| {
+                return_editing_to_queue(state);
+                state.zip_tracks = tracks;
+                state.zip_index = None;
+                let bitrate = audio::normalized(state.local_audio_bitrate);
+                for track in &mut state.zip_tracks {
+                    track.bitrate = bitrate;
+                }
+                clear_editor(state);
+                state.status =
+                    format!("ZIP 文件已读取，共 {count} 首。可统一设置音质后全部添加，也可逐首编辑。");
+            });
+            rerender();
+        }
+        Err(error) => {
+            state::with_state(|state| state.status = error);
+            rerender();
+        }
+    }
+}
+
+const MAX_ZIP_ENTRIES: usize = 200;
+/// Reading more than this out of one ZIP would not fit on the watch anyway; the cap
+/// keeps a malicious archive from filling the phone's disk.
+const MAX_UNPACKED_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Files macOS and Windows put into archives on their own; their presence is not the
+/// user's fault, so they are skipped instead of rejected.
+fn is_archive_noise(name: &str) -> bool {
+    name == ".DS_Store"
+        || name == "__MACOSX"
+        || name.starts_with("__MACOSX/")
+        || name.starts_with("__MACOSX\\")
+        || name == "Thumbs.db"
+}
+
+/// Reads a ZIP that must be flat and hold nothing but MP3 files, and returns its tracks.
+fn queue_zip(path: &Path) -> Result<Vec<state::LocalQueuedTrack>, String> {
+    let file = std::fs::File::open(path).map_err(|error| format!("无法打开 ZIP：{error}"))?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|_| "ZIP 文件不规范".to_string())?;
+    // Only files, directly at the root: no folders and nothing else in the archive.
+    let mut entries = Vec::new();
+    let mut unpacked: u64 = 0;
+    for index in 0..archive.len() {
+        let entry = archive
+            .by_index(index)
+            .map_err(|_| "ZIP 文件不规范".to_string())?;
+        let name = entry
+            .name()
+            .map_err(|_| "ZIP 文件不规范".to_string())?
+            .to_string();
+        if is_archive_noise(&name) {
+            continue;
+        }
+        if entry.is_dir() || name.contains('/') || name.contains('\\') || name.starts_with('.') {
+            return Err("ZIP 文件不规范：里面有其他文件或文件夹".to_string());
+        }
+        unpacked = unpacked.saturating_add(entry.size());
+        if unpacked > MAX_UNPACKED_BYTES {
+            return Err("ZIP 文件过大：解压后超过 512 MB".to_string());
+        }
+        entries.push((index, name));
+    }
+    if entries.is_empty() {
+        return Err("ZIP 文件不规范：里面没有 MP3 文件".to_string());
+    }
+    if entries.len() > MAX_ZIP_ENTRIES {
+        return Err(format!("ZIP 内文件过多，最多 {MAX_ZIP_ENTRIES} 首"));
+    }
+    let directory = artwork::unique_output_directory("zip-import");
+    std::fs::create_dir_all(&directory)
+        .map_err(|error| format!("无法创建解压目录：{error}"))?;
+    let owner = std::sync::Arc::new(import::TempDirectory(directory.clone()));
+    let mut tracks = Vec::new();
+    for (index, name) in entries {
+        let mut entry = archive
+            .by_index(index)
+            .map_err(|_| "ZIP 文件不规范".to_string())?;
+        // The index keeps two entries with the same name from overwriting each other.
+        let output = directory.join(format!("{index:03}-{name}"));
+        let mut target = std::fs::File::create(&output)
+            .map_err(|error| format!("无法写入解压文件：{error}"))?;
+        std::io::copy(&mut entry, &mut target)
+            .map_err(|error| format!("无法读取 ZIP 内的 {name}：{error}"))?;
+        drop(target);
+        let size = std::fs::metadata(&output).map(|meta| meta.len()).unwrap_or(0);
+        if !crate::sniff::is_mp3(&output).unwrap_or(false) {
+            let _ = std::fs::remove_dir_all(&directory);
+            return Err("ZIP 文件不规范：里面有其他文件或文件夹".to_string());
+        }
+        let id3::EmbeddedMedia { tags, cover, lyrics } = id3::read_media(&output);
+        let duration_ms = mp3_duration::from_path(&output)
+            .ok()
+            .map(|duration| duration.as_millis().min(u128::from(u32::MAX)) as u32)
+            .unwrap_or(0);
+        let stem = name
+            .rsplit_once('.')
+            .map(|(stem, _)| stem.to_string())
+            .unwrap_or_else(|| name.clone());
+        let cover_path = cover.and_then(store_embedded_cover).map(|file| file.path);
+        let lyrics_path = lyrics
+            .and_then(|lyrics| store_embedded_lyrics(lyrics, duration_ms))
+            .map(|file| file.path);
+        let artist = tags.artist.unwrap_or_default();
+        tracks.push(state::LocalQueuedTrack {
+            id: local_track_id(),
+            name: tags
+                .title
+                .filter(|title| !title.trim().is_empty())
+                .unwrap_or(stem),
+            artists: if artist.trim().is_empty() {
+                Vec::new()
+            } else {
+                vec![artist.trim().to_string()]
+            },
+            album: tags.album.unwrap_or_default(),
+            duration_ms,
+            audio_path: output.to_string_lossy().into_owned(),
+            size,
+            cover_path,
+            lyrics_path,
+            lyrics_format: "lrc",
+            bitrate: audio::DEFAULT,
+            source_dirs: vec![owner.clone()],
+            prepared: false,
+            prepared_audio: None,
+            prepared_dir: None,
+        });
+    }
+    Ok(tracks)
 }
 
 fn search_cloud() {
@@ -562,6 +1128,7 @@ async fn start_cloud_song(song: state::CloudSong, snapshot: UiState) {
             palette: prepared.palette,
             assets: prepared.assets,
             temp_directory,
+            extra_dirs: Vec::new(),
         });
     });
     rerender();
@@ -796,7 +1363,12 @@ pub fn page(state: &UiState) -> View {
         .child(header(state))
         .maybe(device_picker(state))
         .maybe((!device).then(no_device))
-        .maybe(transfer(state))
+        // The local tab shows the transfer card under its upload list.
+        .maybe(if state.tab == Tab::Local {
+            None
+        } else {
+            transfer(state)
+        })
         .maybe(notice(state))
         .maybe(import::abort_blocked().then(|| button("重试取消", EVENT_CANCEL, "soft", "red", "1")))
         .child(tabs(state))
@@ -943,9 +1515,40 @@ fn transfer(state: &UiState) -> Option<View> {
     } else {
         button("知道了", EVENT_DISMISS, "soft", "gray", "1")
     };
-    Some(
-        card()
+    // A batch shows two bars: the whole list and the file on the wire.
+    let batch = (state.local_batch_total > 1).then(|| {
+        let done = state.local_batch_done.min(state.local_batch_total);
+        let batch_percent = done
+            .saturating_mul(100)
+            .checked_div(state.local_batch_total)
+            .unwrap_or(0);
+        stack(4)
             .child(
+                row()
+                    .child(
+                        line(
+                            &format!("总进度 {done} / {}", state.local_batch_total),
+                            12,
+                            tone::MUTED,
+                        )
+                        .grow(),
+                    )
+                    .child(badge(&format!("{batch_percent}%"), "gray")),
+            )
+            .child(
+                View::new(Kind::Progress, None)
+                    .prop("value", &batch_percent.to_string())
+                    .prop("max", "100")
+                    .prop("size", "2")
+                    .prop("color", "gray"),
+            )
+    });
+    let mut body = card();
+    if let Some(batch) = batch {
+        body = body.child(batch);
+    }
+    Some(
+        body.child(
                 row()
                     .child(
                         stack(2)
@@ -1251,16 +1854,53 @@ fn cloud_playlist_tracks(state: &UiState) -> View {
 // --- Local files -----------------------------------------------------------------------------
 
 fn local_tab(state: &UiState) -> View {
-    let audio = match &state.audio {
-        None => card()
+    // Transfer first, so an upward swipe lands on the progress right away.
+    let mut layout = stack(14).maybe(transfer(state));
+    layout = layout.child(local_queue_card(state)).child(local_editor(state));
+    layout
+}
+
+fn local_editor(state: &UiState) -> View {
+    // Nothing imported yet: the page only offers the import entry.
+    if state.audio.is_none() && state.zip_tracks.is_empty() {
+        return card()
             .align_center()
             .padding(28)
-            .child(heading("选择一首 MP3", 18))
+            .child(heading("导入", 18))
             .child(
-                text("会自动读取歌名、歌手、专辑和时长。", 13, tone::MUTED)
+                text("选择一首 MP3，或选择一个 ZIP 批量导入", 13, tone::MUTED)
                     .class("rt-r-ta-center"),
             )
-            .child(button("选择文件", EVENT_PICK_AUDIO, "solid", "blue", "3")),
+            .child(
+                row()
+                    .gap(10)
+                    .justify_center()
+                    .child(button("选择 MP3", EVENT_PICK_AUDIO, "solid", "blue", "3"))
+                    .child(button("选择 ZIP", EVENT_PICK_ZIP, "soft", "gray", "3")),
+            );
+    }
+    let picker = card()
+        .child(heading("编辑", 15))
+        .child(line(
+            "修改歌曲信息、封面、歌词和音质后，添加到上传列表。",
+            12,
+            tone::MUTED,
+        ))
+        .child(
+            row()
+                .gap(10)
+                .child(button("更换 MP3", EVENT_PICK_AUDIO, "soft", "gray", "2"))
+                .child(button("更换 ZIP", EVENT_PICK_ZIP, "soft", "gray", "2")),
+        );
+    let selection = zip_picker(state);
+    // The first entry of the ZIP dropdown edits the whole batch at once.
+    if !state.zip_tracks.is_empty() && state.zip_index.is_none() {
+        return stack(14)
+            .child(picker)
+            .maybe(selection)
+            .child(zip_all_quality(state));
+    }
+    let audio = match &state.audio {
         Some(file) => {
             let mut meta = size_text(file.size);
             if file.duration_ms != 0 {
@@ -1272,9 +1912,7 @@ fn local_tab(state: &UiState) -> View {
                     .child(button("更换", EVENT_PICK_AUDIO, "soft", "gray", "2")),
             )
         }
-    };
-    let Some(_) = &state.audio else {
-        return audio;
+        None => return stack(14).child(picker).maybe(selection),
     };
     let details = card()
         .child(heading("歌曲信息", 15))
@@ -1286,39 +1924,274 @@ fn local_tab(state: &UiState) -> View {
                 .child(field("歌手", input("可不填", &state.artist, EVENT_ARTIST)))
                 .child(field("专辑", input("可不填", &state.album, EVENT_ALBUM))),
         );
-    let extra = |label: &str, file: Option<&state::SelectedFile>, empty: &str, event: &str| {
-        let (detail, action) = match file {
-            Some(file) => (file.name.clone(), "更换"),
-            None => (empty.to_string(), "选择"),
+    let extra =
+        |label: &str, file: Option<&state::SelectedFile>, empty: &str, event: &str, embedded: bool| {
+            let (detail, action) = match file {
+                Some(file) => (
+                    if embedded {
+                        format!("已从音频提取 · {}", file.name)
+                    } else {
+                        file.name.clone()
+                    },
+                    "更换",
+                ),
+                None => (empty.to_string(), "选择"),
+            };
+            row()
+                .child(stack(2).grow().child(title(label, 14)).child(line(&detail, 12, tone::MUTED)))
+                .child(button(action, event, "soft", "gray", "2"))
         };
-        row()
-            .child(stack(2).grow().child(title(label, 14)).child(line(&detail, 12, tone::MUTED)))
-            .child(button(action, event, "soft", "gray", "2"))
-    };
     let extras = card()
         .child(heading("封面和歌词", 15))
         .child(extra(
             "封面",
             state.cover.as_ref(),
-            "JPG 或 PNG，会自动裁剪并取色",
+            "未找到内嵌封面，可手动选择 JPG 或 PNG 图片",
             EVENT_PICK_COVER,
+            state.cover_embedded,
         ))
         .child(View::new(Kind::Separator, None).prop("size", "4"))
         .child(extra(
             "歌词",
             state.lyrics.as_ref(),
-            "LRC、JSON 或 TXT",
+            "未找到内嵌歌词，可手动选择 LRC、JSON 或 TXT 文件",
             EVENT_PICK_LYRICS,
+            state.lyrics_embedded,
         ));
-    let start = View::new(Kind::Button, None)
+    let quality = card()
+        .child(heading("音质压缩", 15))
+        .child(local_quality_select(state.editor_bitrate))
+        .child(line(&compressed_size_text(state), 12, tone::MUTED));
+    let label = if state.editing_local.is_some() {
+        "保存修改"
+    } else {
+        "添加到队列"
+    };
+    let add = View::new(Kind::Button, None)
         .prop("variant", "solid")
         .prop("color", "blue")
         .prop("size", "3")
         .width_full()
-        .on(On::Click, EVENT_START_LOCAL)
-        .disabled_if(import_blocked(state) || state.track_name.trim().is_empty())
-        .child(View::new(Kind::Span, Some("导入到手表")));
-    stack(14).child(audio).child(details).child(extras).child(start)
+        .on(On::Click, EVENT_LOCAL_ADD)
+        .disabled_if(state.track_name.trim().is_empty())
+        .child(View::new(Kind::Span, Some(label)));
+    let mut layout = stack(14)
+        .child(picker)
+        .maybe(selection)
+        .child(audio)
+        .child(details)
+        .child(quality)
+        .child(extras)
+        .child(add);
+    if state.editing_local.is_some() {
+        layout = layout.child(
+            button("取消修改", EVENT_CANCEL_EDIT, "soft", "gray", "2").width_full(),
+        );
+    }
+    layout
+}
+
+/// Quality card of the "for all songs" entry: one bitrate for the whole ZIP.
+fn zip_all_quality(state: &UiState) -> View {
+    let count = state.zip_tracks.len();
+    let mixed = zip_bitrate_mixed(state);
+    // A ZIP whose songs differ has no single bitrate to show, so the picker reports the
+    // mixture instead. That entry exists only to carry the label and cannot be chosen.
+    let select = if mixed {
+        local_quality_select_value(MIXED_BITRATE).child(
+            View::new(Kind::Option, Some("多种压缩程度"))
+                .prop("value", MIXED_BITRATE)
+                .disabled(),
+        )
+    } else {
+        local_quality_select(state.local_audio_bitrate)
+    };
+    let hint = if mixed {
+        "各首音质不同，从列表中选择一项即可统一全部歌曲。"
+    } else {
+        "对 ZIP 中全部歌曲生效；也可以在下拉菜单里单独修改某一首。"
+    };
+    card()
+        .child(heading("音质压缩", 15))
+        .child(select)
+        .child(line(&format!("{hint}共 {count} 首。"), 12, tone::MUTED))
+        .child(line(&zip_total_size_text(state), 12, tone::MUTED))
+        .child(
+            View::new(Kind::Button, None)
+                .prop("variant", "solid")
+                .prop("color", "blue")
+                .prop("size", "3")
+                .width_full()
+                .on(On::Click, EVENT_LOCAL_ADD_ALL)
+                .child(View::new(Kind::Span, Some(&format!("全部添加到队列（{count} 首）")))),
+        )
+}
+
+/// Whether the songs of the ZIP carry more than one compression level.
+fn zip_bitrate_mixed(state: &UiState) -> bool {
+    let mut bitrates = state.zip_tracks.iter().map(|track| track.bitrate);
+    let Some(first) = bitrates.next() else {
+        return false;
+    };
+    bitrates.any(|bitrate| bitrate != first)
+}
+
+/// What all songs of the ZIP will weigh with their own compression levels.
+fn zip_total_size_text(state: &UiState) -> String {
+    let bytes: u64 = state
+        .zip_tracks
+        .iter()
+        .map(|track| {
+            if track.bitrate != audio::ORIGINAL && track.duration_ms > 0 {
+                // duration (ms) × bitrate (kbps) ÷ 8 = bytes.
+                u64::from(track.duration_ms) * u64::from(track.bitrate) / 8
+            } else {
+                track.size
+            }
+        })
+        .sum();
+    if state
+        .zip_tracks
+        .iter()
+        .all(|track| track.bitrate == audio::ORIGINAL)
+    {
+        format!("保持原始音质，总体积约 {}", size_text(bytes))
+    } else {
+        format!("压缩后总体积约 {}", size_text(bytes))
+    }
+}
+
+/// The songs read from the ZIP, with "for all songs" as the first entry.
+fn zip_picker(state: &UiState) -> Option<View> {
+    if state.zip_tracks.is_empty() {
+        return None;
+    }
+    let selected = match state.zip_index {
+        Some(index) => index.to_string(),
+        None => "all".to_string(),
+    };
+    let mut select = View::new(Kind::Select, None)
+        .prop("size", "2")
+        .prop("default-value", &selected)
+        .prop("key", EVENT_ZIP_SELECT)
+        .on(On::Change, EVENT_ZIP_SELECT)
+        .child(
+            View::new(Kind::Option, Some(&format!("对于所有（{} 首）", state.zip_tracks.len())))
+                .prop("value", "all"),
+        );
+    for (index, track) in state.zip_tracks.iter().enumerate() {
+        select = select.child(
+            View::new(Kind::Option, Some(&format!("{}. {}", index + 1, track.name)))
+                .prop("value", &index.to_string()),
+        );
+    }
+    Some(
+        card()
+            .child(heading("ZIP 歌曲", 15))
+            .child(select)
+            .child(line(
+                "第一个选项统一设置所有歌曲的音质，其余选项逐首编辑。",
+                12,
+                tone::MUTED,
+            )),
+    )
+}
+
+/// The upload list sits above the transfer card; the button starts it when it waits.
+fn local_queue_card(state: &UiState) -> View {
+    let waiting = state.local_queue.len();
+    let mut view = card()
+        .child(
+            row()
+                .align_start()
+                .child(
+                    stack(2)
+                        .grow()
+                        .child(heading("上传列表", 15))
+                        .child(line(&format!("{waiting} 首等待上传"), 12, tone::MUTED)),
+                )
+                .child(
+                    button("开始上传", EVENT_START_QUEUE, "solid", "blue", "2")
+                        .disabled_if(import_blocked(state) || state.local_queue.is_empty()),
+                ),
+        );
+    if state.local_queue.is_empty() {
+        view = view.child(line("队列为空，添加文件后会自动开始上传。", 12, tone::MUTED));
+    }
+    for item in &state.local_queue {
+        view = view.child(
+            row()
+                .child(
+                    stack(2)
+                        .grow()
+                        .child(title(&item.name, 14))
+                        .child(line(
+                            &format!("等待上传 · {}", bitrate_text(item.bitrate)),
+                            12,
+                            tone::MUTED,
+                        )),
+                )
+                .child(button(
+                    "编辑",
+                    &format!("{EVENT_LOCAL_EDIT_PREFIX}{}", item.id),
+                    "soft",
+                    "gray",
+                    "2",
+                ))
+                .child(button(
+                    "取消",
+                    &format!("{EVENT_LOCAL_QUEUE_CANCEL_PREFIX}{}", item.id),
+                    "soft",
+                    "gray",
+                    "2",
+                )),
+        );
+    }
+    view
+}
+
+fn bitrate_text(bitrate: u32) -> String {
+    if bitrate == audio::ORIGINAL {
+        "不压缩".to_string()
+    } else {
+        format!("{bitrate} kbps")
+    }
+}
+
+fn local_quality_select(bitrate: u32) -> View {
+    local_quality_select_value(&bitrate.to_string())
+}
+
+fn local_quality_select_value(value: &str) -> View {
+    let option = |label: &str, value: u32| {
+        View::new(Kind::Option, Some(label)).prop("value", &value.to_string())
+    };
+    View::new(Kind::Select, None)
+        .prop("size", "2")
+        .prop("default-value", value)
+        .prop("key", EVENT_LOCAL_QUALITY)
+        .on(On::Change, EVENT_LOCAL_QUALITY)
+        .child(option("不压缩音质 · 默认", audio::ORIGINAL))
+        .child(option("128 kbps · 高音质", audio::HIGH))
+        .child(option("96 kbps · 中音质", audio::STANDARD))
+        .child(option("64 kbps · 低音质", audio::SMALL))
+        .child(option("32 kbps · 极低音质", audio::TINY))
+}
+
+/// What the file will weigh after the selected compression.
+fn compressed_size_text(state: &UiState) -> String {
+    let Some(audio) = &state.audio else {
+        return String::new();
+    };
+    if state.editor_bitrate == audio::ORIGINAL {
+        return format!("文件压缩后的体积：保持原始大小（{}）", size_text(audio.size));
+    }
+    if audio.duration_ms == 0 {
+        return "文件压缩后的体积：无法估算".to_string();
+    }
+    // duration (ms) × bitrate (kbps) ÷ 8 = bytes.
+    let bytes = u64::from(audio.duration_ms) * u64::from(state.editor_bitrate) / 8;
+    format!("文件压缩后的体积约 {}", size_text(bytes))
 }
 
 // --- The watch's library ---------------------------------------------------------------------
@@ -1583,11 +2456,16 @@ fn duration_text(duration_ms: u32) -> String {
     format!("{}:{:02}", duration_ms / 60_000, duration_ms / 1_000 % 60)
 }
 
+static LOCAL_TRACK_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn local_track_id() -> u64 {
-    SystemTime::now()
+    let millis = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
-        .as_millis() as u64
+        .as_millis() as u64;
+    // Files queued together share the same millisecond; the counter keeps them apart.
+    let sequence = LOCAL_TRACK_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    millis.saturating_mul(1000).saturating_add(sequence % 1000)
 }
 
 fn qr_image_url(value: &str) -> String {
@@ -1616,7 +2494,7 @@ mod tests {
         state.cloud_queue.push(import::ImportRequest {
             addr: "watch".into(), track_id: 2, name: "second".into(),
             artists: vec![], album: String::new(), duration_ms: 0,
-            palette: artwork::Palette::default(), assets: vec![], temp_directory: None,
+            palette: artwork::Palette::default(), assets: vec![], temp_directory: None, extra_dirs: vec![],
         });
         let first = song(1, "first", "", "", 1);
         let second = song(2, "second", "", "", 1);
@@ -1838,5 +2716,122 @@ mod tests {
             let json = page(&state).to_json(&mut id);
             std::fs::write(format!("{dir}/{name}.json"), json.to_string()).unwrap();
         }
+    }
+
+    fn write_zip(path: &Path, entries: &[(&str, &[u8], bool)]) {
+        let file = std::fs::File::create(path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default();
+        for (name, bytes, directory) in entries {
+            if *directory {
+                zip.add_directory(*name, options).unwrap();
+            } else {
+                use std::io::Write;
+                zip.start_file(*name, options).unwrap();
+                zip.write_all(bytes).unwrap();
+            }
+        }
+        zip.finish().unwrap();
+    }
+
+    fn sample_mp3() -> Vec<u8> {
+        use rusty_mp3::{Mp3Encoder, Mp3EncoderConfig};
+        let pcm = vec![0.0f32; 2 * 8_000];
+        let mut encoder = Mp3Encoder::new(Mp3EncoderConfig {
+            bitrate_kbps: 64,
+            vbr_quality: None,
+        });
+        encoder.push_pcm_f32(&pcm, 2, 8_000).unwrap();
+        encoder.finish();
+        let mut bytes = Vec::new();
+        while let Ok(packet) = encoder.next_packet() {
+            bytes.extend_from_slice(&packet);
+        }
+        bytes
+    }
+
+    #[test]
+    fn zip_import_accepts_a_flat_archive_of_mp3s() {
+        let directory = artwork::unique_output_directory("zip-test");
+        std::fs::create_dir_all(&directory).unwrap();
+        let audio = sample_mp3();
+        let archive = directory.join("batch.zip");
+        write_zip(&archive, &[("one.mp3", &audio, false), ("two.mp3", &audio, false)]);
+        let tracks = queue_zip(&archive).unwrap();
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0].name, "one");
+        assert!(tracks.iter().all(|track| track.cover_path.is_none()));
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn zip_import_rejects_folders_and_non_audio() {
+        let directory = artwork::unique_output_directory("zip-reject-test");
+        std::fs::create_dir_all(&directory).unwrap();
+        let audio = sample_mp3();
+        let with_folder = directory.join("folder.zip");
+        write_zip(&with_folder, &[("music/one.mp3", &audio, false)]);
+        assert!(queue_zip(&with_folder).unwrap_err().contains("不规范"));
+        let with_text = directory.join("text.zip");
+        write_zip(&with_text, &[("one.mp3", &audio, false), ("readme.txt", b"hi", false)]);
+        assert!(queue_zip(&with_text).unwrap_err().contains("不规范"));
+        let with_dir = directory.join("dir.zip");
+        write_zip(&with_dir, &[("album/", b"", true)]);
+        assert!(queue_zip(&with_dir).unwrap_err().contains("不规范"));
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn zip_import_skips_archive_noise() {
+        let directory = artwork::unique_output_directory("zip-noise-test");
+        std::fs::create_dir_all(&directory).unwrap();
+        let audio = sample_mp3();
+        let archive = directory.join("noise.zip");
+        write_zip(
+            &archive,
+            &[
+                (".DS_Store", b"junk", false),
+                ("__MACOSX/._one.mp3", b"junk", false),
+                ("one.mp3", &audio, false),
+                ("two.mp3", &audio, false),
+            ],
+        );
+        let tracks = queue_zip(&archive).unwrap();
+        assert_eq!(tracks.len(), 2);
+        assert!(tracks.iter().all(|track| track.size > 0));
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn mixed_zip_quality_shows_a_summary_entry_that_cannot_be_chosen() {
+        let track = |id: u64, bitrate: u32| crate::state::LocalQueuedTrack {
+            id,
+            name: format!("song{id}"),
+            artists: Vec::new(),
+            album: String::new(),
+            duration_ms: 0,
+            audio_path: "/nonexistent/song.mp3".into(),
+            size: 0,
+            cover_path: None,
+            lyrics_path: None,
+            lyrics_format: "none",
+            bitrate,
+            source_dirs: Vec::new(),
+            prepared: false,
+            prepared_audio: None,
+            prepared_dir: None,
+        };
+        let mut ui = UiState::default();
+        ui.zip_tracks = vec![track(1, audio::HIGH), track(2, audio::SMALL)];
+        assert!(zip_bitrate_mixed(&ui));
+        let mut id = 0;
+        let json = zip_all_quality(&ui).to_json(&mut id).to_string();
+        assert!(json.contains("多种压缩程度"));
+        // Once every song shares a level the summary entry goes away.
+        ui.zip_tracks[1].bitrate = audio::HIGH;
+        assert!(!zip_bitrate_mixed(&ui));
+        let mut id = 0;
+        let json = zip_all_quality(&ui).to_json(&mut id).to_string();
+        assert!(!json.contains("多种压缩程度"));
     }
 }

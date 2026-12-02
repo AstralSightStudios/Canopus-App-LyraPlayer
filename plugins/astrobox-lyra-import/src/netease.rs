@@ -11,7 +11,7 @@ use std::{
 
 use aes::Aes128;
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
-use cipher::{BlockEncrypt, BlockEncryptMut, KeyInit, block_padding::Pkcs7};
+use cipher::{BlockCipherEncrypt, KeyInit};
 use md5::{Digest, Md5};
 use num_bigint::BigUint;
 use serde::{Deserialize, Deserializer};
@@ -754,6 +754,14 @@ fn weapi(path: &str, mut data: Value, cookie: &str) -> Result<ApiRequest, String
     })
 }
 
+fn hex_lower(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn hex_upper(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02X}")).collect()
+}
+
 fn aes_cbc_base64(input: &[u8], key: &[u8; 16]) -> Result<String, String> {
     let padding = 16 - input.len() % 16;
     let mut bytes = Vec::with_capacity(input.len() + padding);
@@ -765,7 +773,7 @@ fn aes_cbc_base64(input: &[u8], key: &[u8; 16]) -> Result<String, String> {
         for (byte, prior) in block.iter_mut().zip(previous) {
             *byte ^= prior;
         }
-        cipher.encrypt_block(block.into());
+        cipher.encrypt_block(block.try_into().expect("AES block is 16 bytes"));
         previous.copy_from_slice(block);
     }
     Ok(BASE64.encode(bytes))
@@ -810,14 +818,18 @@ fn eapi(path: &str, mut data: Value, cookie: &str) -> ApiRequest {
     }
     let text = serde_json::to_string(&data).unwrap_or_else(|_| "{}".into());
     let digest = Md5::digest(format!("nobody{path}use{text}md5forencrypt").as_bytes());
-    let signed = format!("{path}{EAPI_DELIMITER}{text}{EAPI_DELIMITER}{digest:x}");
+    let signed = format!(
+        "{path}{EAPI_DELIMITER}{text}{EAPI_DELIMITER}{}",
+        hex_lower(&digest)
+    );
     let mut bytes = signed.into_bytes();
-    let message_len = bytes.len();
-    bytes.resize(message_len + 16, 0);
-    let encrypted = Aes128::new(EAPI_KEY.into())
-        .encrypt_padded_mut::<Pkcs7>(&mut bytes, message_len)
-        .unwrap_or(&[]);
-    let params = encrypted
+    let padding = 16 - bytes.len() % 16;
+    bytes.resize(bytes.len() + padding, padding as u8);
+    let cipher = Aes128::new(EAPI_KEY.into());
+    for block in bytes.chunks_exact_mut(16) {
+        cipher.encrypt_block(block.try_into().expect("AES block is 16 bytes"));
+    }
+    let params = bytes
         .iter()
         .map(|byte| format!("{byte:02X}"))
         .collect::<String>();
@@ -857,7 +869,7 @@ fn device_id() -> &'static str {
         let counter = ID_COUNTER.fetch_add(1, Ordering::Relaxed);
         let first = Md5::digest(format!("{nonce}:{counter}:0").as_bytes());
         let second = Md5::digest(format!("{counter}:{nonce}:1").as_bytes());
-        let mut value = format!("{first:X}{second:X}");
+        let mut value = format!("{}{}", hex_upper(&first), hex_upper(&second));
         value.truncate(52);
         value
     })
