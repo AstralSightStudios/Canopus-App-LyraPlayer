@@ -1,6 +1,6 @@
 # AstroBox Lyra Import
 
-作者：thel（光境）
+作者：Searchstars、LightLand
 
 AstroBox NG API level 4 插件：把本地 MP3 或网易云音乐通过 CanopusConnect 直接导入手表上的 Lyra Player
 （Canopus 模块 `lyra_player`）。音乐以二进制数据流写入手表，不需要快应用，也不经过 interconnect。
