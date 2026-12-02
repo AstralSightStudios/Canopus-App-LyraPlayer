@@ -86,6 +86,7 @@ impl lifecycle::Guest for LyraImportPlugin {
         state::with_state(|state| {
             if let Some(bitrate) = saved_bitrate {
                 state.local_audio_bitrate = bitrate;
+                state.editor_bitrate = bitrate;
             }
             state.netease_audio_bitrate =
                 netease::normalized_audio_bitrate(state.netease_audio_bitrate);

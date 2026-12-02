@@ -367,8 +367,8 @@ pub async fn drive_local_queue() {
                 return None;
             }
             let addr = state.selected_addr.clone();
-            let bitrate = state.local_audio_bitrate;
             let item = state.local_queue.remove(0);
+            let bitrate = item.bitrate;
             state.local_current = Some(item.id);
             Some((item, addr, bitrate))
         });
@@ -379,10 +379,15 @@ pub async fn drive_local_queue() {
         if let Err(error) = result {
             state::with_state(|state| {
                 state.local_current = None;
+                // The song left the queue without being transferred: it still belongs to
+                // the batch, so the total bar must account for it.
+                count_local_processed(state);
                 state.status = format!("《{name}》无法开始导入：{error}");
             });
             continue;
         }
+        // Use the transfer time to get the next song ready.
+        precompress_next();
         break;
     }
     crate::ui::rerender();
@@ -399,6 +404,9 @@ async fn start_local_track(
         return Err("请选择已连接设备".to_string());
     }
     let mut extra_dirs = track.source_dirs.clone();
+    if let Some(directory) = &track.prepared_dir {
+        extra_dirs.push(directory.clone());
+    }
     let size = fs::metadata(&track.audio_path)
         .map_err(|error| format!("无法读取音频：{error}"))?
         .len();
@@ -407,10 +415,14 @@ async fn start_local_track(
     } else {
         0
     };
-    let mut audio_path = track.audio_path.clone();
+    let mut audio_path = track
+        .prepared_audio
+        .clone()
+        .unwrap_or_else(|| track.audio_path.clone());
     // Never "upscale" a file that is already below the selected bitrate.
-    let compress =
-        bitrate != crate::audio::ORIGINAL && (source_kbps == 0 || bitrate < source_kbps);
+    let compress = !track.prepared
+        && bitrate != crate::audio::ORIGINAL
+        && (source_kbps == 0 || bitrate < source_kbps);
     if compress {
         let directory = crate::artwork::unique_output_directory("local-audio");
         let compressed = directory.join("audio.mp3");
@@ -468,6 +480,81 @@ async fn start_local_track(
         extra_dirs,
     })
     .await
+}
+
+/// Counts a song whose transfer ended in a failure or a cancel, so the batch bar can
+/// still reach its total.
+pub fn count_local_processed(state: &mut state::UiState) {
+    state.local_batch_done = state
+        .local_batch_done
+        .saturating_add(1)
+        .min(state.local_batch_total.max(1));
+}
+
+/// Compresses the first song that has no prepared copy yet. Called while another
+/// song transfers so the wait time is shared.
+pub fn precompress_next() {
+    let target = state::with_state(|state| {
+        state
+            .local_queue
+            .iter()
+            .enumerate()
+            .find(|(_, item)| !item.prepared)
+            .map(|(index, item)| {
+                (
+                    index,
+                    item.audio_path.clone(),
+                    item.name.clone(),
+                    item.duration_ms,
+                    item.bitrate,
+                    item.size,
+                )
+            })
+    });
+    let Some((index, audio_path, name, duration_ms, bitrate, size)) = target else {
+        return;
+    };
+    let source_kbps = if duration_ms > 0 {
+        (size.saturating_mul(8) / u64::from(duration_ms)) as u32
+    } else {
+        0
+    };
+    let needed = bitrate != crate::audio::ORIGINAL && (source_kbps == 0 || bitrate < source_kbps);
+    if !needed {
+        state::with_state(|state| {
+            if let Some(item) = state.local_queue.get_mut(index) {
+                item.prepared = true;
+            }
+        });
+        return;
+    }
+    state::with_state(|state| state.status = format!("正在压缩《{name}》…"));
+    crate::ui::rerender();
+    let directory = crate::artwork::unique_output_directory("local-audio");
+    let compressed = directory.join("audio.mp3");
+    let result = fs::create_dir_all(&directory)
+        .map_err(|error| format!("无法创建压缩目录：{error}"))
+        .and_then(|_| crate::audio::compress(Path::new(&audio_path), &compressed, bitrate));
+    match result {
+        Ok(()) => state::with_state(|state| {
+            if let Some(item) = state.local_queue.get_mut(index) {
+                item.prepared = true;
+                item.prepared_audio = Some(compressed.to_string_lossy().into_owned());
+                item.prepared_dir = Some(Arc::new(TempDirectory(directory)));
+            }
+        }),
+        Err(error) => {
+            let _ = fs::remove_dir_all(&directory);
+            // Marked anyway: retrying the same unreadable file before every song would
+            // only stall the queue. It is then sent uncompressed.
+            state::with_state(|state| {
+                if let Some(item) = state.local_queue.get_mut(index) {
+                    item.prepared = true;
+                }
+            });
+            tracing::warn!(%error, "queued compression failed");
+        }
+    }
 }
 
 pub async fn start(request: ImportRequest) -> Result<(), String> {
@@ -645,7 +732,9 @@ async fn pump(id: u64) {
                         *guard = None;
                         state::with_state(|state| {
                             state.active = false;
-                            state.local_current = None;
+                            if state.local_current.take().is_some() {
+                                state.local_batch_done = state.local_batch_done.saturating_add(1);
+                            }
                             state.sent = total;
                             state.speed_bytes_per_second = (total as f64 / seconds) as u64;
                             state.status = "导入完成，歌曲已出现在手表的 Lyra Player 中。".to_string();
@@ -767,7 +856,11 @@ fn failure_text(failure: Failure) -> String {
 fn finish_error(error: &str) {
     state::with_state(|state| {
         state.active = false;
-        state.local_current = None;
+        // A local song that was on the wire ended here too (failed or cancelled), so it
+        // counts as processed and the batch bar does not get stuck.
+        if state.local_current.take().is_some() {
+            count_local_processed(state);
+        }
         if state.cloud_current.is_some() {
             state.cloud_error = format!("《{}》导入失败：{error}", state.import_title);
         }
@@ -1057,7 +1150,14 @@ where
                 addr: active.addr, req: 0, sending: false,
                 acknowledged: false, started: Instant::now(),
             });
-            state::with_state(|state| state.active = false);
+            state::with_state(|state| {
+                state.active = false;
+                // The cancelled song is gone from the queue; count it so the batch bar
+                // can still reach its total.
+                if state.local_current.take().is_some() {
+                    count_local_processed(state);
+                }
+            });
         }
         let Some(pending) = barrier.as_mut() else { return };
         if pending.sending { return; }

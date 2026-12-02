@@ -58,11 +58,20 @@ pub struct LocalQueuedTrack {
     pub album: String,
     pub duration_ms: u32,
     pub audio_path: String,
+    /// Size of the audio file, kept from the moment the song is read.
+    pub size: u64,
     pub cover_path: Option<String>,
     pub lyrics_path: Option<String>,
     pub lyrics_format: &'static str,
+    /// Bitrate this song is compressed to when it reaches the front; 0 keeps the original.
+    pub bitrate: u32,
     /// Directories the queued files live in; removed once the item is dropped.
     pub source_dirs: Vec<std::sync::Arc<crate::import::TempDirectory>>,
+    /// Whether the compression decision was already made for this song.
+    pub prepared: bool,
+    /// Compressed copy ready to upload; `None` with `prepared` means no compression is needed.
+    pub prepared_audio: Option<String>,
+    pub prepared_dir: Option<std::sync::Arc<crate::import::TempDirectory>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -142,13 +151,27 @@ pub struct UiState {
     /// Whether the cover/lyrics came out of the picked MP3's ID3 tag.
     pub cover_embedded: bool,
     pub lyrics_embedded: bool,
-    /// Bitrate the local import is compressed to; 0 keeps the original.
+    /// Bitrate the whole-ZIP import is compressed to; 0 keeps the original.
     pub local_audio_bitrate: u32,
+    /// Bitrate shown in the per-song editor; kept apart so switching back to "for all"
+    /// still shows the bitrate chosen there.
+    pub editor_bitrate: u32,
     /// Local imports waiting for their turn; the running one is not in here.
     pub local_queue: Vec<LocalQueuedTrack>,
     pub local_driving: bool,
     /// Queue id of the local import that is being transferred.
     pub local_current: Option<u64>,
+    /// Songs in the current upload batch and how many of them already finished.
+    pub local_batch_total: usize,
+    pub local_batch_done: usize,
+    /// The queued track taken out into the editor; put back when editing is cancelled.
+    pub editing_local: Option<LocalQueuedTrack>,
+    /// Where that track sat in the queue, so cancelling restores its place.
+    pub editing_index: Option<usize>,
+    /// Songs read from the selected ZIP; they go to the queue one by one.
+    pub zip_tracks: Vec<LocalQueuedTrack>,
+    /// Index into `zip_tracks`; `None` is the "for all songs" entry.
+    pub zip_index: Option<usize>,
     pub track_name: String,
     pub artist: String,
     pub album: String,
@@ -206,6 +229,7 @@ pub fn with_state<R>(f: impl FnOnce(&mut UiState) -> R) -> R {
         .get_or_init(|| {
             Mutex::new(UiState {
                 local_audio_bitrate: crate::audio::DEFAULT,
+                editor_bitrate: crate::audio::DEFAULT,
                 ..UiState::default()
             })
         })
